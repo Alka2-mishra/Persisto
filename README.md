@@ -27,6 +27,12 @@ Copy-Item client/.env.example client/.env
 
 `MONGODB_URI` defaults to a local MongoDB URL. The API still starts if MongoDB is unavailable; the health response reports the connection state. `CORS_ORIGINS` is a comma-separated allow-list for direct cross-origin API calls; the Vite development proxy does not require CORS. Keep actual credentials in ignored `.env` files.
 
+The API loads `server/.env` relative to its source file, including when started from the repository root. `JWT_SECRET` must contain at least 32 random characters; restart the API after changing it. A local secret is configured in the ignored `server/.env` for this checkout.
+
+Authentication uses bcrypt password hashes, short-lived JWT access cookies, and rotating opaque refresh cookies. Set `JWT_SECRET` to at least 32 random characters. Production enables `Secure` cookies by default; set `COOKIE_SAME_SITE` and `COOKIE_SECURE` to match the deployment topology. Auth endpoints are rate limited in-process, so multi-instance deployments should use a shared limiter store.
+
+The client exposes `/login`, `/register`, and the protected `/profile` screen. Authentication cookies are HttpOnly and are not persisted in browser storage. Workspace changes are cached in IndexedDB and synchronized through the durable operation outbox.
+
 ## Run
 
 Start the Vite client and Express API together:

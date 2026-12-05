@@ -20,6 +20,7 @@ import DeviceScene from './components/DeviceScene.jsx'
 import Header from './components/Header.jsx'
 import ProductPreview from './components/ProductPreview.jsx'
 import SectionHeading from './components/SectionHeading.jsx'
+import { Link } from 'react-router-dom'
 
 const currentYear = new Date().getFullYear()
 
@@ -194,7 +195,7 @@ function PricingNote() {
           <h2 id="pricing-title">Pricing is taking shape.</h2>
           <p>We are working out a plan that respects the way people actually work. Details are coming later.</p>
         </div>
-        <a className="button button-dark" href="#product">Explore the product preview <ArrowUpRight size={17} /></a>
+        <Link className="button button-dark" to="/register">Open your workspace <ArrowUpRight size={17} /></Link>
       </div>
     </section>
   )
@@ -251,7 +252,7 @@ function App() {
               <h1 id="hero-title">Your work.<br />Right where<br /><span>you left it.</span></h1>
               <p className="hero-description">A product concept for picking up where you left off across devices, interruptions, and changing connections.</p>
               <div className="hero-actions">
-                <a className="button button-primary" href="#product">Explore the product <ArrowUpRight size={17} /></a>
+                <Link className="button button-primary" to="/register">Open your workspace <ArrowUpRight size={17} /></Link>
                 <a className="text-link text-link-light" href="#how">See how it works <ArrowRight size={16} /></a>
               </div>
               <div className="hero-footnote"><span className="footnote-rule" /> Your Work. Your State. Always in Sync.</div>
@@ -338,7 +339,7 @@ function App() {
             <SectionHeading
               eyebrow="A CLOSER LOOK"
               title="A calmer way back into your work."
-              description="An early product direction, shown as a visual concept. No account or backend is connected."
+              description="An early product direction, shown as a visual concept. Create an account to save your workspace."
               id="product-title"
               light
             />

@@ -1,5 +1,6 @@
 import { ArrowUpRight, Menu, X } from 'lucide-react'
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import Brand from './Brand.jsx'
 
 const links = [
@@ -24,9 +25,10 @@ function Header() {
           {links.map((link) => (
             <a href={link.href} key={link.href} onClick={closeMenu}>{link.label}</a>
           ))}
+          <Link to="/login" onClick={closeMenu}>Sign in</Link>
           <a className="nav-mobile-cta" href="#product" onClick={closeMenu}>Explore the product <ArrowUpRight size={16} /></a>
         </nav>
-        <a className="header-cta" href="#product">Explore the product <ArrowUpRight size={16} /></a>
+        <Link className="header-cta" to="/register">Create account <ArrowUpRight size={16} /></Link>
         <button
           className="menu-toggle"
           type="button"

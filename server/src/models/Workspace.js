@@ -16,12 +16,20 @@ const tabSchema = new mongoose.Schema({
   widgets: { type: [widgetSchema], default: [] },
 }, { _id: false })
 
+const appliedOperationSchema = new mongoose.Schema({
+  operationId: { type: String, required: true },
+  version: { type: Number, required: true },
+}, { _id: false })
+
 const workspaceSchema = new mongoose.Schema({
   owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
   name: { type: String, required: true, trim: true, minlength: 1, maxlength: 80 },
   status: { type: String, enum: ['active', 'paused', 'syncing'], default: 'active' },
   tabs: { type: [tabSchema], default: [] },
   activeTabId: { type: String, required: true },
+  captureState: { type: mongoose.Schema.Types.Mixed, default: null },
+  syncVersion: { type: Number, default: 0, min: 0 },
+  appliedOperations: { type: [appliedOperationSchema], default: [] },
 }, { timestamps: true })
 
 export default mongoose.models.Workspace ?? mongoose.model('Workspace', workspaceSchema)

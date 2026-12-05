@@ -3,8 +3,10 @@ import jwt from 'jsonwebtoken'
 export function authenticate(request, response, next) {
   const authorization = request.get('authorization') ?? ''
   const [scheme, token] = authorization.split(' ')
+  const cookieToken = request.headers.cookie?.split(';').map((part) => part.trim()).find((part) => part.startsWith('persisto_access='))?.slice('persisto_access='.length)
+  const accessToken = cookieToken ? decodeURIComponent(cookieToken) : (scheme === 'Bearer' ? token : null)
 
-  if (scheme !== 'Bearer' || !token) {
+  if (!accessToken) {
     response.status(401).json({ error: 'Authentication required.' })
     return
   }
@@ -15,7 +17,7 @@ export function authenticate(request, response, next) {
   }
 
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET)
+    const payload = jwt.verify(accessToken, process.env.JWT_SECRET, { algorithms: ['HS256'], issuer: 'persisto' })
     request.userId = payload.sub
     next()
   } catch {

@@ -11,8 +11,23 @@ const allowedOrigins = (process.env.CORS_ORIGINS ?? '')
 	.map((origin) => origin.trim())
 	.filter(Boolean)
 
-app.use(cors({ origin: allowedOrigins.length > 0 ? allowedOrigins : false }))
+app.use(cors({
+	origin(origin, callback) {
+		if (!origin) return callback(null, true)
+		return callback(null, allowedOrigins.includes(origin))
+	},
+	credentials: true,
+}))
 app.use(express.json())
+app.use((request, response, next) => {
+	if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && request.get('origin')) {
+		if (!allowedOrigins.includes(request.get('origin'))) {
+			response.status(403).json({ error: 'Request origin is not allowed.' })
+			return
+		}
+	}
+	next()
+})
 app.use('/api/auth', authRouter)
 app.use('/api/health', healthRouter)
 app.use('/api/workspaces', workspaceRouter)

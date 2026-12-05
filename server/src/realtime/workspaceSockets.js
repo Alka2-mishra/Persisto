@@ -3,14 +3,9 @@ import mongoose from 'mongoose'
 import { Server } from 'socket.io'
 import Workspace from '../models/Workspace.js'
 import { processWorkspaceOperation } from '../routes/workspaces.js'
+import { readCookie } from '../utils/cookies.js'
 
 const workspaceRoom = (workspaceId) => `workspace:${workspaceId}`
-
-function cookieValue(cookieHeader, name) {
-  const prefix = `${name}=`
-  const item = cookieHeader?.split(';').map((part) => part.trim()).find((part) => part.startsWith(prefix))
-  return item ? decodeURIComponent(item.slice(prefix.length)) : null
-}
 
 function publicWorkspace(workspace) {
   return {
@@ -28,6 +23,21 @@ function acknowledgement(callback, payload) {
   if (typeof callback === 'function') callback(payload)
 }
 
+function onSocketEvent(socket, eventName, handler) {
+  socket.on(eventName, (...args) => {
+    Promise.resolve().then(() => handler(...args)).catch(() => {
+      const input = args[0] ?? {}
+      const reply = { ok: false, status: 500, error: 'Workspace synchronization failed.' }
+      if (eventName === 'workspace:update') {
+        socket.emit('workspace:sync:ack', { kind: 'operation', operationId: input.operationId, ...reply })
+      } else if (eventName === 'workspace:sync') {
+        socket.emit('workspace:sync:ack', reply)
+      }
+      acknowledgement(args.at(-1), reply)
+    })
+  })
+}
+
 export function configureWorkspaceSockets(httpServer, app) {
   const allowedOrigins = (process.env.CORS_ORIGINS ?? '').split(',').map((origin) => origin.trim()).filter(Boolean)
   const io = new Server(httpServer, {
@@ -43,7 +53,7 @@ export function configureWorkspaceSockets(httpServer, app) {
 
   io.use(async (socket, next) => {
     try {
-      const accessToken = cookieValue(socket.handshake.headers.cookie, 'persisto_access')
+      const accessToken = readCookie(socket.handshake.headers.cookie, 'persisto_access')
       if (!accessToken || !process.env.JWT_SECRET) return next(new Error('Authentication required.'))
       const token = jwt.verify(accessToken, process.env.JWT_SECRET, { algorithms: ['HS256'], issuer: 'persisto' })
       if (!mongoose.isValidObjectId(token.sub)) return next(new Error('Authentication required.'))
@@ -64,7 +74,7 @@ export function configureWorkspaceSockets(httpServer, app) {
   })
 
   io.on('connection', (socket) => {
-    socket.on('workspace:join', async (input, callback) => {
+    onSocketEvent(socket, 'workspace:join', async (input, callback) => {
       const workspaceId = input?.workspaceId
       if (typeof workspaceId !== 'string' || !mongoose.isValidObjectId(workspaceId)) {
         acknowledgement(callback, { ok: false, error: 'Workspace not found.' })
@@ -96,7 +106,7 @@ export function configureWorkspaceSockets(httpServer, app) {
       })
     })
 
-    socket.on('workspace:leave', async (input, callback) => {
+    onSocketEvent(socket, 'workspace:leave', async (input, callback) => {
       const workspaceId = input?.workspaceId
       if (typeof workspaceId !== 'string' || !socket.data.joinedWorkspaces.has(workspaceId)) {
         acknowledgement(callback, { ok: false, error: 'Workspace room is not joined.' })
@@ -114,7 +124,7 @@ export function configureWorkspaceSockets(httpServer, app) {
       acknowledgement(callback, { ok: true, workspaceId })
     })
 
-    socket.on('workspace:sync', async (input, callback) => {
+    onSocketEvent(socket, 'workspace:sync', async (input, callback) => {
       const workspaceId = input?.workspaceId
       if (typeof workspaceId !== 'string' || !socket.data.joinedWorkspaces.has(workspaceId)) {
         acknowledgement(callback, { ok: false, error: 'Join the workspace before syncing.' })
@@ -138,7 +148,7 @@ export function configureWorkspaceSockets(httpServer, app) {
       acknowledgement(callback, snapshot)
     })
 
-    socket.on('workspace:update', async (operation, callback) => {
+    onSocketEvent(socket, 'workspace:update', async (operation, callback) => {
       const workspaceId = operation?.workspaceId
       if (typeof workspaceId !== 'string' || !socket.data.joinedWorkspaces.has(workspaceId)) {
         const rejected = { ok: false, status: 403, error: 'Join the workspace before updating it.' }

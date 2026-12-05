@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "node --test src/services/offlineDatabase.test.js ../shared/workspaceState.test.js",
+    "test": "node --test src/services/offlineDatabase.test.js src/services/qaPerformance.test.js ../shared/workspaceState.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

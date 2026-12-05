@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import { after, before, test } from 'node:test'
 import mongoose from 'mongoose'
 import { io as createClient } from 'socket.io-client'
+import Workspace from '../models/Workspace.js'
 
 process.env.MONGODB_URI = `mongodb://127.0.0.1:27017/persisto_realtime_${randomUUID().replaceAll('-', '')}`
 process.env.JWT_SECRET = randomBytes(32).toString('hex')
@@ -110,6 +111,16 @@ test('authenticated devices join owner-only rooms, sync accepted updates, and sa
   const { socket: unauthorizedSocket } = unauthorized
   const unauthorizedJoin = await emitAck(unauthorizedSocket, 'workspace:join', { workspaceId })
   assert.equal(unauthorizedJoin.ok, false)
+
+  const originalFindOne = Workspace.findOne
+  Workspace.findOne = () => { throw new Error('simulated database failure') }
+  try {
+    const failedJoin = await emitAck(first.socket, 'workspace:join', { workspaceId })
+    assert.equal(failedJoin.ok, false)
+    assert.equal(failedJoin.status, 500)
+  } finally {
+    Workspace.findOne = originalFindOne
+  }
 
   await emitAck(secondSocket, 'workspace:join', { workspaceId })
   const connectedEvent = waitFor(secondSocket, 'device:connected')

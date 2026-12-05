@@ -6,6 +6,7 @@ import User from '../models/User.js'
 import RefreshToken from '../models/RefreshToken.js'
 import { authenticate } from '../middleware/authenticate.js'
 import { createDemoWorkspace } from '../seed/demo-workspace.js'
+import { readCookie } from '../utils/cookies.js'
 
 const router = Router()
 const ACCESS_COOKIE = 'persisto_access'
@@ -33,16 +34,10 @@ function clearSessionCookies(response) {
   response.clearCookie(REFRESH_COOKIE, { ...cookieOptions, path: '/api/auth' })
 }
 
-function readCookie(request, name) {
-  const prefix = `${name}=`
-  const part = request.headers.cookie?.split(';').map((item) => item.trim()).find((item) => item.startsWith(prefix))
-  return part ? decodeURIComponent(part.slice(prefix.length)) : null
-}
-
 function readAccessToken(request) {
   const authorization = request.get('authorization') ?? ''
   const [scheme, token] = authorization.split(' ')
-  return readCookie(request, ACCESS_COOKIE) ?? (scheme === 'Bearer' ? token : null)
+  return readCookie(request.headers.cookie, ACCESS_COOKIE) ?? (scheme === 'Bearer' ? token : null)
 }
 
 function hashToken(token) { return createHash('sha256').update(token).digest('hex') }
@@ -106,7 +101,7 @@ router.post('/login', rateLimit, async (request, response) => {
 
 router.post('/refresh', rateLimit, async (request, response) => {
   ensureConfigured()
-  const rawToken = readCookie(request, REFRESH_COOKIE)
+  const rawToken = readCookie(request.headers.cookie, REFRESH_COOKIE)
   if (!rawToken) return response.status(401).json({ error: 'Refresh session is missing or expired.' })
   const replacement = randomBytes(48).toString('base64url')
   const current = await RefreshToken.findOneAndUpdate(
@@ -131,7 +126,7 @@ router.get('/session', async (request, response) => {
     }
   }
 
-  const rawToken = readCookie(request, REFRESH_COOKIE)
+  const rawToken = readCookie(request.headers.cookie, REFRESH_COOKIE)
   if (!rawToken) return response.json({ user: null })
   if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
     const error = new Error('Authentication is not configured. Set a JWT_SECRET of at least 32 characters.')
@@ -158,7 +153,7 @@ router.get('/session', async (request, response) => {
 })
 
 router.post('/logout', async (request, response) => {
-  const rawToken = readCookie(request, REFRESH_COOKIE)
+  const rawToken = readCookie(request.headers.cookie, REFRESH_COOKIE)
   if (rawToken) await RefreshToken.deleteOne({ tokenHash: hashToken(rawToken) })
   clearSessionCookies(response)
   return response.status(204).end()

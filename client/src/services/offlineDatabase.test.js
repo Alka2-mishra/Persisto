@@ -4,12 +4,14 @@ import { after, beforeEach, test } from 'node:test'
 import { normalizeWorkspaceState } from '../../../shared/workspaceState.js'
 import {
   getOfflineWorkspace,
+  hasUnsynchronizedWorkspaceOperations,
   listRecoverableOperations,
   listValidWorkspaceSnapshots,
   offlineDb,
   persistWorkspaceCapture,
   persistWorkspaceUpdate,
   resolveOfflineConflict,
+  removeOfflineWorkspace,
   syncOutbox,
 } from './offlineDatabase.js'
 
@@ -95,6 +97,24 @@ test('resolving a conflict preserves the original operation and queues an audite
   assert.equal(resolution.operation.baseVersion, 1)
   assert.equal(resolution.operation.payload.baseWorkspace.name, 'Server title')
   assert.equal(resolution.operation.payload.resolution, 'local')
+})
+
+test('resolved conflict history does not block workspace deletion after sync', async () => {
+  const workspace = { _id: workspaceId, name: 'Resolved', status: 'active', activeTabId: 'overview', tabs: [{ id: 'overview', name: 'Overview', widgets: [] }] }
+  await offlineDb.workspaces.put({ id: workspaceId, ownerId, workspace, serverVersion: 2, syncStatus: 'synced', updatedAt: Date.now() })
+  await offlineDb.outbox.put({ operationId: 'resolved-audit', workspaceId, status: 'resolved' })
+  assert.equal(await hasUnsynchronizedWorkspaceOperations(workspaceId), false)
+  await removeOfflineWorkspace(workspaceId)
+  assert.equal(await offlineDb.workspaces.get(workspaceId), undefined)
+  assert.equal(await offlineDb.outbox.where('workspaceId').equals(workspaceId).count(), 0)
+})
+
+test('pending and conflicted operations continue to block workspace deletion', async () => {
+  await offlineDb.outbox.put({ operationId: 'pending-delete', workspaceId, status: 'pending' })
+  assert.equal(await hasUnsynchronizedWorkspaceOperations(workspaceId), true)
+  await assert.rejects(removeOfflineWorkspace(workspaceId), /unsynchronized changes/)
+  await offlineDb.outbox.update('pending-delete', { status: 'conflict' })
+  await assert.rejects(removeOfflineWorkspace(workspaceId), /unsynchronized changes/)
 })
 
 test('restoring a prior version appends an operation without replacing pending recovery work', async () => {

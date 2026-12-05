@@ -41,6 +41,11 @@ async function request(path, { token, cookie, method = 'GET', body } = {}) {
 test('authenticated owners can create, edit, search, restore, and delete serialized workspaces', async () => {
   const rejected = await request('/api/workspaces')
   assert.equal(rejected.response.status, 401)
+  const malformedAccessCookie = await request('/api/workspaces', { cookie: 'persisto_access=%E0%A4%A' })
+  assert.equal(malformedAccessCookie.response.status, 401)
+  const malformedSessionCookie = await request('/api/auth/session', { cookie: 'persisto_access=%E0%A4%A; persisto_refresh=%E0%A4%A' })
+  assert.equal(malformedSessionCookie.response.status, 200)
+  assert.equal(malformedSessionCookie.payload.user, null)
   const anonymousSession = await request('/api/auth/session')
   assert.equal(anonymousSession.response.status, 200)
   assert.equal(anonymousSession.payload.user, null)

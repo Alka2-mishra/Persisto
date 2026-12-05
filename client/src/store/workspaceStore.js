@@ -15,6 +15,7 @@ import {
   reconcileRealtimeWorkspace,
   recoverSendingOperations,
   removeOfflineWorkspace,
+  hasUnsynchronizedWorkspaceOperations,
   resolveOfflineConflict,
   removeOfflineProfile,
   setLastActiveWorkspace,
@@ -270,8 +271,7 @@ export const useWorkspaceStore = create((set, get) => ({
     return restored
   },
   deleteWorkspace: async (workspaceId) => {
-    const remaining = await offlineDb.outbox.where('workspaceId').equals(workspaceId).count()
-    if (remaining) throw new Error('This workspace still has unsynchronized changes. Reconnect and sync before deleting it.')
+    if (await hasUnsynchronizedWorkspaceOperations(workspaceId)) throw new Error('This workspace still has unsynchronized changes. Reconnect and sync before deleting it.')
     await request(`/api/workspaces/${workspaceId}`, { method: 'DELETE' })
     await removeOfflineWorkspace(workspaceId)
     set((state) => ({ workspaces: state.workspaces.filter((workspace) => workspace._id !== workspaceId) }))

@@ -151,11 +151,19 @@ function getLocalWorkspaceValue(record) {
 
 export async function removeOfflineWorkspace(workspaceId) {
   await offlineDb.transaction('rw', offlineDb.workspaces, offlineDb.snapshots, offlineDb.outbox, async () => {
-    const queued = await offlineDb.outbox.where('workspaceId').equals(workspaceId).count()
-    if (queued) throw new Error('This workspace still has unsynchronized changes. Sync them before deleting it.')
+    const operations = await offlineDb.outbox.where('workspaceId').equals(workspaceId).toArray()
+    if (operations.some((operation) => ['pending', 'sending', 'conflict'].includes(operation.status))) {
+      throw new Error('This workspace still has unsynchronized changes. Sync them before deleting it.')
+    }
     await offlineDb.workspaces.delete(workspaceId)
     await offlineDb.snapshots.where('workspaceId').equals(workspaceId).delete()
+    await offlineDb.outbox.where('workspaceId').equals(workspaceId).delete()
   })
+}
+
+export async function hasUnsynchronizedWorkspaceOperations(workspaceId) {
+  const operations = await offlineDb.outbox.where('workspaceId').equals(workspaceId).toArray()
+  return operations.some((operation) => ['pending', 'sending', 'conflict'].includes(operation.status))
 }
 
 export async function listWorkspaceSnapshots(workspaceId) {

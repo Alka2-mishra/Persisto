@@ -1,10 +1,11 @@
 import jwt from 'jsonwebtoken'
+import { readCookie } from '../utils/cookies.js'
 
 export function authenticate(request, response, next) {
   const authorization = request.get('authorization') ?? ''
   const [scheme, token] = authorization.split(' ')
-  const cookieToken = request.headers.cookie?.split(';').map((part) => part.trim()).find((part) => part.startsWith('persisto_access='))?.slice('persisto_access='.length)
-  const accessToken = cookieToken ? decodeURIComponent(cookieToken) : (scheme === 'Bearer' ? token : null)
+  const cookieToken = readCookie(request.headers.cookie, 'persisto_access')
+  const accessToken = cookieToken ?? (scheme === 'Bearer' ? token : null)
 
   if (!accessToken) {
     response.status(401).json({ error: 'Authentication required.' })

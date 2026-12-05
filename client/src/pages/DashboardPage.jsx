@@ -7,6 +7,7 @@ import {
   CircleHelp,
   Command,
   FileText,
+  History,
   LayoutDashboard,
   LogOut,
   MoreHorizontal,
@@ -20,14 +21,18 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import Brand from '../components/Brand.jsx'
 import WidgetCard from '../components/dashboard/WidgetCard.jsx'
 import WorkspaceDialog from '../components/dashboard/WorkspaceDialog.jsx'
+import ConflictResolution from '../components/dashboard/ConflictResolution.jsx'
 import { StateCaptureService } from '../services/stateCapture.js'
+import { connectWorkspaceRealtime } from '../services/workspaceRealtime.js'
 import { useWorkspaceStore } from '../store/workspaceStore.js'
 import './dashboard.css'
+
+const RecoveryScreen = lazy(() => import('../components/dashboard/RecoveryScreen.jsx'))
 
 const widgetLibrary = [
   { type: 'revenueChart', title: 'Revenue', description: 'Sample revenue over time', icon: BarChart3, size: 'wide', settings: { range: '7d', unit: 'USD', values: [38, 52, 45, 70, 61, 84, 76] }, filters: { period: '7d', region: 'all' } },
@@ -104,17 +109,31 @@ function DashboardPage() {
   const updateWorkspace = useWorkspaceStore((state) => state.updateWorkspace)
   const saveWorkspaceCapture = useWorkspaceStore((state) => state.saveWorkspaceCapture)
   const loadWorkspace = useWorkspaceStore((state) => state.loadWorkspace)
+  const activateWorkspace = useWorkspaceStore((state) => state.activateWorkspace)
+  const loadRecovery = useWorkspaceStore((state) => state.loadRecovery)
+  const restoreRecoverySnapshot = useWorkspaceStore((state) => state.restoreRecoverySnapshot)
   const deleteWorkspace = useWorkspaceStore((state) => state.deleteWorkspace)
   const logoutRequest = useWorkspaceStore((state) => state.logout)
   const searchWorkspaces = useWorkspaceStore((state) => state.searchWorkspaces)
   const online = useWorkspaceStore((state) => state.online)
   const syncStatus = useWorkspaceStore((state) => state.syncStatus)
   const pendingOperations = useWorkspaceStore((state) => state.pendingOperations)
+  const conflicts = useWorkspaceStore((state) => state.conflicts)
+  const resolveConflict = useWorkspaceStore((state) => state.resolveConflict)
   const startOfflineSync = useWorkspaceStore((state) => state.startOfflineSync)
   const syncPending = useWorkspaceStore((state) => state.syncPending)
+  const realtimeStatus = useWorkspaceStore((state) => state.realtimeStatus)
+  const realtimeDevices = useWorkspaceStore((state) => state.realtimeDevices)
+  const setRealtimeStatus = useWorkspaceStore((state) => state.setRealtimeStatus)
+  const setRealtimeDevices = useWorkspaceStore((state) => state.setRealtimeDevices)
+  const updateRealtimeDevice = useWorkspaceStore((state) => state.updateRealtimeDevice)
+  const reconcileRealtimeWorkspace = useWorkspaceStore((state) => state.reconcileRealtimeWorkspace)
   const navigate = useNavigate()
   const [selectedId, setSelectedId] = useState(null)
   const [draftWorkspace, setDraftWorkspace] = useState(null)
+  const [selectedWidgetIds, setSelectedWidgetIds] = useState([])
+  const [recoveryData, setRecoveryData] = useState(null)
+  const [recoveryOpen, setRecoveryOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [scrollPosition, setScrollPosition] = useState(0)
@@ -129,6 +148,7 @@ function DashboardPage() {
   const [draggedId, setDraggedId] = useState(null)
   const selectedIdRef = useRef(selectedId)
   const restoredWorkspaceIds = useRef(new Set())
+  const recoveryPromptShown = useRef(false)
   const scrollSampleTimer = useRef(null)
   const [captureService] = useState(() => new StateCaptureService({
       onSchedule: async (state) => {
@@ -161,9 +181,30 @@ function DashboardPage() {
 
   useEffect(() => {
     loadWorkspaces().then((items) => {
-      if (items.length && !selectedIdRef.current) setSelectedId(items[0]._id)
+      if (items.length && !selectedIdRef.current) {
+        const preferred = useWorkspaceStore.getState().preferredWorkspaceId
+        setSelectedId(items.find((item) => item._id === preferred)?._id ?? items[0]._id)
+      }
     }).catch((error) => setPageError(error.message))
   }, [loadWorkspaces])
+
+  useEffect(() => {
+    if (selectedId) void activateWorkspace(selectedId)
+  }, [selectedId, activateWorkspace])
+
+  useEffect(() => {
+    if (!selectedId) return undefined
+    let active = true
+    loadRecovery(selectedId).then((data) => {
+      if (!active || !data) return
+      setRecoveryData(data)
+      if (!recoveryPromptShown.current) {
+        recoveryPromptShown.current = true
+        setRecoveryOpen(true)
+      }
+    }).catch((error) => { if (active) setPageError(error.message) })
+    return () => { active = false }
+  }, [selectedId, loadRecovery])
 
   useEffect(() => startOfflineSync(), [startOfflineSync, user?.id])
 
@@ -176,6 +217,7 @@ function DashboardPage() {
       if (!detail.captureState) return
       const restored = captureService.restore(detail.captureState)
       setSelectedId(restored.ui.activeWorkspaceId)
+      setSelectedWidgetIds(restored.ui.selectedWidgetIds)
       setQuery(restored.ui.searchQuery)
       setSidebarOpen(restored.ui.sidebarOpen)
       const y = restored.ui.scrollPositions.window
@@ -197,8 +239,51 @@ function DashboardPage() {
 
   const savedWorkspace = workspaces.find((workspace) => workspace._id === selectedId)
   const workspace = draftWorkspace?._id === selectedId ? draftWorkspace : savedWorkspace
+  const workspaceId = workspace?._id
+  const knownWorkspaceVersion = useRef(workspace?.syncVersion ?? 0)
+  useEffect(() => { knownWorkspaceVersion.current = workspace?.syncVersion ?? 0 }, [workspace?.syncVersion])
+
+  useEffect(() => {
+    if (!workspaceId || !restoredWorkspaceIds.current.has(selectedId)) return undefined
+    let active = true
+    let disconnect = null
+    setRealtimeDevices([])
+    setRealtimeStatus('connecting')
+    connectWorkspaceRealtime({
+      workspaceId,
+      knownVersion: knownWorkspaceVersion.current,
+      onStatus: setRealtimeStatus,
+      onDevices: setRealtimeDevices,
+      onDeviceConnected: (device) => updateRealtimeDevice(device, true),
+      onDeviceDisconnected: (device) => updateRealtimeDevice(device, false),
+      onWorkspace: (remoteWorkspace) => {
+        void reconcileRealtimeWorkspace(remoteWorkspace).then((result) => {
+          if (!active || !result?.workspace || result.conflict) return
+          setDraftWorkspace((draft) => draft?._id === remoteWorkspace._id ? result.workspace : draft)
+        }).catch((error) => setPageError(error.message))
+      },
+    }).then((close) => {
+      if (!active) close()
+      else disconnect = close
+    }).catch((error) => {
+      if (active) {
+        setRealtimeStatus('error')
+        setPageError(error.message)
+      }
+    })
+    return () => {
+      active = false
+      disconnect?.()
+      setRealtimeStatus('disconnected')
+    }
+  }, [workspaceId, selectedId, reconcileRealtimeWorkspace, setRealtimeStatus, setRealtimeDevices, updateRealtimeDevice])
+
   const activeTab = workspace?.tabs?.find((tab) => tab.id === workspace.activeTabId) ?? workspace?.tabs?.[0]
   const widgets = useMemo(() => [...(activeTab?.widgets ?? [])].sort((a, b) => a.position - b.position), [activeTab])
+  const visibleWidgetIds = useMemo(() => widgets.map((widget) => `${activeTab?.id}:${widget.id}`), [widgets, activeTab?.id])
+  const capturedWidgetIds = useMemo(() => selectedWidgetIds.length && selectedWidgetIds.every((id) => visibleWidgetIds.includes(id))
+    ? selectedWidgetIds
+    : visibleWidgetIds, [selectedWidgetIds, visibleWidgetIds])
   const existingTypes = new Set(widgets.map((widget) => widget.type))
   const availableWidgets = widgetLibrary.filter((widget) => !existingTypes.has(widget.type))
 
@@ -206,16 +291,48 @@ function DashboardPage() {
     if (!workspace || !restoredWorkspaceIds.current.has(selectedId)) return
     captureService.schedule(workspace, {
       activeWorkspaceId: selectedId,
-      selectedWidgetIds: widgets.map((widget) => `${activeTab?.id}:${widget.id}`),
+      selectedWidgetIds: capturedWidgetIds,
       searchQuery: query,
       scrollPositions: { window: scrollPosition },
       sidebarOpen,
     })
-  }, [workspace, selectedId, activeTab?.id, widgets, query, scrollPosition, sidebarOpen, captureService])
+  }, [workspace, selectedId, activeTab?.id, widgets, capturedWidgetIds, query, scrollPosition, sidebarOpen, captureService])
 
   useEffect(() => () => { void captureService.flush().catch(() => {}) }, [captureService])
 
   if (!user) return <Navigate to="/login" replace />
+
+  function applyRecoveredUi(ui) {
+    if (!ui) return
+    setSelectedWidgetIds(ui.selectedWidgetIds ?? [])
+    setQuery(ui.searchQuery ?? '')
+    setSidebarOpen(ui.sidebarOpen !== false)
+    const y = ui.scrollPositions?.window
+    if (Number.isFinite(y)) requestAnimationFrame(() => window.scrollTo(0, y))
+  }
+
+  async function continueFromLatest(snapshot) {
+    applyRecoveredUi(snapshot?.ui)
+    setRecoveryOpen(false)
+  }
+
+  async function openRecoveryTimeline() {
+    if (!selectedId) return
+    try {
+      const data = await loadRecovery(selectedId)
+      if (data) { setRecoveryData(data); setRecoveryOpen(true) }
+    } catch (error) {
+      setPageError(error.message)
+    }
+  }
+
+  async function restorePreviousSnapshot(snapshot) {
+    const restored = await restoreRecoverySnapshot(selectedId, snapshot)
+    setDraftWorkspace(null)
+    applyRecoveredUi(restored.ui)
+    setRecoveryOpen(false)
+    void loadRecovery(selectedId).then(setRecoveryData)
+  }
 
   function commit(changes) {
     if (!workspace) return
@@ -351,11 +468,21 @@ function DashboardPage() {
             <span className={`sync-indicator ${online ? 'sync-online' : 'sync-offline'}`} aria-live="polite">
               {online ? (syncStatus === 'syncing' ? 'Syncing' : syncStatus === 'conflict' ? 'Sync conflict' : syncStatus === 'auth-required' ? 'Sign in to sync' : pendingOperations || syncStatus === 'pending' ? `${pendingOperations || 1} queued` : 'Synced') : 'Offline · saved locally'}
             </span>
+            <span className={`realtime-indicator realtime-${realtimeStatus}`} title={`Realtime ${realtimeStatus}`}><i />{realtimeStatus === 'connected' ? `Live · ${realtimeDevices.length} device${realtimeDevices.length === 1 ? '' : 's'}` : realtimeStatus === 'connecting' ? 'Connecting' : 'Reconnecting'}</span>
+            <button type="button" className="topbar-icon" title="Workspace recovery timeline" aria-label="Open workspace recovery timeline" onClick={() => void openRecoveryTimeline()}><History size={16} /></button>
             <button type="button" className="topbar-icon" title={sidebarOpen ? 'Close sidebar' : 'Open sidebar'} aria-label={sidebarOpen ? 'Close sidebar' : 'Open sidebar'} onClick={() => setSidebarOpen((open) => !open)}>{sidebarOpen ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</button>
             <button type="button" className="topbar-avatar" title={user?.email}>{user?.name?.slice(0, 1).toUpperCase() ?? 'P'}</button>
           </div>
         </header>
         <div className="dashboard-content">
+          {recoveryOpen && recoveryData && <Suspense fallback={null}><RecoveryScreen
+            recovery={recoveryData}
+            workspaceName={recoveryData.workspace?.name ?? workspace?.name ?? 'Workspace'}
+            onContinue={continueFromLatest}
+            onRestore={restorePreviousSnapshot}
+            onClose={() => setRecoveryOpen(false)}
+          /></Suspense>}
+          <ConflictResolution conflicts={conflicts} workspaces={workspaces} onResolve={resolveConflict} />
           {pageError && <div className="dashboard-alert" role="alert"><span>{pageError}</span><button type="button" aria-label="Dismiss message" onClick={() => setPageError('')}><X size={15} /></button></div>}
           {loading && !workspace ? (
             <div className="dashboard-loading"><span className="large-spinner" />Loading your workspace</div>

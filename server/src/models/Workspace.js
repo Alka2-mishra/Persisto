@@ -21,6 +21,17 @@ const appliedOperationSchema = new mongoose.Schema({
   version: { type: Number, required: true },
 }, { _id: false })
 
+const operationHistorySchema = new mongoose.Schema({
+  operationId: { type: String, required: true },
+  deviceId: { type: String, required: true },
+  version: { type: Number, required: true },
+  baseVersion: { type: Number, required: true },
+  operationType: { type: String, required: true },
+  changedPaths: { type: [String], default: [] },
+  resolution: { type: String, default: null },
+  createdAt: { type: Date, default: Date.now },
+}, { _id: false })
+
 const workspaceSchema = new mongoose.Schema({
   owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
   name: { type: String, required: true, trim: true, minlength: 1, maxlength: 80 },
@@ -30,6 +41,7 @@ const workspaceSchema = new mongoose.Schema({
   captureState: { type: mongoose.Schema.Types.Mixed, default: null },
   syncVersion: { type: Number, default: 0, min: 0 },
   appliedOperations: { type: [appliedOperationSchema], default: [] },
+  operationHistory: { type: [operationHistorySchema], default: [] },
 }, { timestamps: true })
 
 export default mongoose.models.Workspace ?? mongoose.model('Workspace', workspaceSchema)

@@ -1,6 +1,6 @@
 # Persisto
 
-Persisto is a real-time, cross-device workspace continuity platform. This repository currently contains the project foundation only; application features have not been implemented.
+Persisto is a real-time, cross-device workspace continuity platform. It includes authenticated workspaces, a dashboard with editable widgets, explicit state capture, an IndexedDB outbox for offline work, and Socket.IO updates across active devices.
 
 ## Requirements
 
@@ -31,7 +31,7 @@ The API loads `server/.env` relative to its source file, including when started 
 
 Authentication uses bcrypt password hashes, short-lived JWT access cookies, and rotating opaque refresh cookies. Set `JWT_SECRET` to at least 32 random characters. Production enables `Secure` cookies by default; set `COOKIE_SAME_SITE` and `COOKIE_SECURE` to match the deployment topology. Auth endpoints are rate limited in-process, so multi-instance deployments should use a shared limiter store.
 
-The client exposes `/login`, `/register`, and the protected `/profile` screen. Authentication cookies are HttpOnly and are not persisted in browser storage. Workspace changes are cached in IndexedDB and synchronized through the durable operation outbox.
+The client exposes `/login`, `/register`, and the protected dashboard. Authentication cookies are HttpOnly and are not persisted in browser storage. Workspace changes are cached in IndexedDB and synchronized through the durable operation outbox; active devices receive committed updates through Socket.IO.
 
 ## Run
 
@@ -43,7 +43,7 @@ npm run dev
 
 The client is available at http://localhost:5173 and the API at http://localhost:3000. Vite forwards `/api` requests to the API. Check the endpoint at http://localhost:3000/api/health or through the client at http://localhost:5173/api/health.
 
-Separate commands are available as `npm run dev:client` and `npm run dev:server`. Use `npm run build` and `npm run lint` for client validation.
+Separate commands are available as `npm run dev:client` and `npm run dev:server`. Use `npm run build` and `npm run lint` for client validation. Server tests run with `npm test --prefix server`; the realtime synchronization integration test is `node --test src/tests/realtime.test.js` from `server`.
 
 ## Structure
 

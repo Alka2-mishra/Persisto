@@ -2,21 +2,29 @@ import { create } from 'zustand'
 import {
   cacheRemoteWorkspaces,
   getOfflineWorkspace,
+  getLastActiveWorkspace,
+  listOfflineConflicts,
+  listRecoverableOperations,
+  listValidWorkspaceSnapshots,
   listOfflineWorkspaces,
   loadOfflineProfile,
   offlineDb,
   pendingOperationCount,
   persistWorkspaceCapture,
   persistWorkspaceUpdate,
+  reconcileRealtimeWorkspace,
   recoverSendingOperations,
   removeOfflineWorkspace,
+  resolveOfflineConflict,
   removeOfflineProfile,
+  setLastActiveWorkspace,
   requestPersistentStorage,
   saveOfflineProfile,
   scheduleOutboxSync,
   subscribeNetwork,
   syncOutbox,
 } from '../services/offlineDatabase.js'
+import { deserializeWorkspaceState, normalizeWorkspaceState, reconstructWorkspaceState } from '../../../shared/workspaceState.js'
 
 const apiBaseUrl = import.meta.env.VITE_API_URL ?? ''
 let sessionRestorePromise = null
@@ -45,9 +53,13 @@ export const useWorkspaceStore = create((set, get) => ({
   online: globalThis.navigator?.onLine !== false,
   syncStatus: 'synced',
   pendingOperations: 0,
+  realtimeStatus: 'disconnected',
+  conflicts: [],
+  realtimeDevices: [],
   sessionReady: false,
   setSessionReady: (value) => set({ sessionReady: value }),
   workspaces: [],
+  preferredWorkspaceId: null,
   loading: false,
   authenticate: async (mode, form) => {
     const payload = await request(`/api/auth/${mode}`, { method: 'POST', body: form })
@@ -85,12 +97,20 @@ export const useWorkspaceStore = create((set, get) => ({
     try {
       const payload = await request('/api/workspaces')
       const workspaces = await cacheRemoteWorkspaces(ownerId, payload.workspaces)
-      set({ workspaces, loading: false, online: true })
+      const recovery = await request('/api/workspaces/recovery/last-active').catch(() => null)
+      const localPreferred = await getLastActiveWorkspace(ownerId)
+      const preferredWorkspaceId = recovery?.workspaceId && workspaces.some((item) => item._id === recovery.workspaceId)
+        ? recovery.workspaceId
+        : localPreferred && workspaces.some((item) => item._id === localPreferred) ? localPreferred : workspaces[0]?._id ?? null
+      if (preferredWorkspaceId) await setLastActiveWorkspace(ownerId, preferredWorkspaceId)
+      set({ workspaces, loading: false, online: true, preferredWorkspaceId })
       void get().syncPending()
       return workspaces
     } catch (error) {
       const workspaces = await listOfflineWorkspaces(ownerId).catch(() => [])
-      set({ workspaces, loading: false, online: globalThis.navigator?.onLine !== false, syncStatus: globalThis.navigator?.onLine === false ? 'offline' : get().syncStatus })
+      const localPreferred = await getLastActiveWorkspace(ownerId)
+      const preferredWorkspaceId = localPreferred && workspaces.some((item) => item._id === localPreferred) ? localPreferred : workspaces[0]?._id ?? null
+      set({ workspaces, loading: false, online: globalThis.navigator?.onLine !== false, syncStatus: globalThis.navigator?.onLine === false ? 'offline' : get().syncStatus, preferredWorkspaceId })
       if (workspaces.length || globalThis.navigator?.onLine === false) return workspaces
       if (/Authentication|required|expired/i.test(error.message)) get().clearSession()
       throw error
@@ -103,8 +123,8 @@ export const useWorkspaceStore = create((set, get) => ({
     set((state) => ({ workspaces: [payload.workspace, ...state.workspaces.filter((item) => item._id !== payload.workspace._id)] }))
     return payload.workspace
   },
-  updateWorkspace: async (workspaceId, changes) => {
-    const result = await persistWorkspaceUpdate({ ownerId: get().user.id, workspaceId, changes })
+  updateWorkspace: async (workspaceId, changes, options = {}) => {
+    const result = await persistWorkspaceUpdate({ ownerId: get().user.id, workspaceId, changes, coalesce: options.coalesce !== false })
     const workspace = { ...result.workspace, localSyncStatus: 'pending' }
     set((state) => ({ workspaces: state.workspaces.map((item) => item._id === workspaceId ? workspace : item), syncStatus: 'pending' }))
     get().scheduleSync()
@@ -129,6 +149,125 @@ export const useWorkspaceStore = create((set, get) => ({
       if (workspace) return workspace
       throw error
     }
+  },
+  activateWorkspace: async (workspaceId) => {
+    const ownerId = get().user?.id
+    if (!ownerId || !workspaceId) return
+    await setLastActiveWorkspace(ownerId, workspaceId)
+    set({ preferredWorkspaceId: workspaceId })
+    try { await request(`/api/workspaces/${workspaceId}/activate`, { method: 'POST' }) } catch { /* Keep the local preference while offline; the server revalidates it later. */ }
+  },
+  loadRecovery: async (workspaceId) => {
+    const ownerId = get().user?.id
+    if (!ownerId || !workspaceId) return null
+    const localSnapshots = await listValidWorkspaceSnapshots(workspaceId)
+    const pendingOperations = await listRecoverableOperations(workspaceId)
+    let serverWorkspace = null
+    let serverSnapshots = []
+    let online = false
+    try {
+      const payload = await request(`/api/workspaces/${workspaceId}/recovery`)
+      serverWorkspace = payload.workspace
+      await cacheRemoteWorkspaces(ownerId, [serverWorkspace])
+      online = true
+      serverSnapshots = payload.snapshots.flatMap((snapshot) => {
+        try {
+          if (typeof snapshot.snapshotId !== 'string' || String(snapshot.workspace?._id) !== workspaceId || !Number.isInteger(snapshot.version)) return []
+          let ui = { activeWorkspaceId: workspaceId }
+          try {
+            const capture = deserializeWorkspaceState(snapshot.captureState)
+            if (capture.workspace.id === workspaceId) ui = capture.ui
+          } catch { /* Rebuild the view from the validated workspace when capture data is unavailable. */ }
+          const state = normalizeWorkspaceState(snapshot.workspace, ui)
+          state.stateId = snapshot.snapshotId
+          state.capturedAt = new Date(snapshot.createdAt).toISOString()
+          return [{
+            snapshotId: snapshot.snapshotId,
+            version: snapshot.version,
+            createdAt: snapshot.createdAt,
+            source: 'Persisto cloud',
+            state,
+            workspace: reconstructWorkspaceState(state).workspace,
+            ui: state.ui,
+          }]
+        } catch { return [] }
+      })
+      await offlineDb.snapshots.bulkPut(serverSnapshots.map((snapshot) => ({
+        snapshotId: snapshot.snapshotId, workspaceId, state: snapshot.state,
+        createdAt: new Date(snapshot.createdAt).getTime(), version: snapshot.version, source: snapshot.source,
+      })))
+    } catch {
+      serverWorkspace = null
+    }
+    const cachedWorkspace = await getOfflineWorkspace(workspaceId, ownerId)
+    const currentWorkspace = cachedWorkspace ?? serverWorkspace
+    if (!currentWorkspace) return null
+    const timeline = [...localSnapshots, ...serverSnapshots]
+      .filter((snapshot, index, all) => all.findIndex((item) => item.snapshotId === snapshot.snapshotId) === index)
+      .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())
+    const currentState = (() => {
+      try {
+        const captured = deserializeWorkspaceState(currentWorkspace.captureState)
+        if (captured.workspace.id === workspaceId) {
+          const state = normalizeWorkspaceState(currentWorkspace, captured.ui)
+          state.stateId = captured.stateId
+          state.capturedAt = captured.capturedAt
+          return state
+        }
+      } catch { /* Reconstruct the current cached workspace below. */ }
+      return normalizeWorkspaceState(currentWorkspace, { activeWorkspaceId: workspaceId })
+    })()
+    if (pendingOperations.length || !timeline.length) {
+      timeline.unshift({
+        snapshotId: `current:${workspaceId}:${currentWorkspace.syncVersion ?? 0}:${currentWorkspace.updatedAt ?? Date.now()}`,
+        version: currentWorkspace.syncVersion ?? 0,
+        createdAt: currentWorkspace.updatedAt ?? new Date().toISOString(),
+        source: pendingOperations.length ? 'This device · unsynchronized' : online ? 'Persisto cloud' : 'This device',
+        state: currentState,
+        workspace: reconstructWorkspaceState(currentState).workspace,
+        ui: currentState.ui,
+      })
+    }
+    if (!timeline.length) {
+      const capture = currentWorkspace.captureState
+      let state = null
+      try {
+        const candidate = deserializeWorkspaceState(capture)
+        if (candidate.workspace.id === workspaceId) state = candidate
+      } catch { /* Fall back to a fresh state from the current owned workspace. */ }
+      state ??= normalizeWorkspaceState(currentWorkspace, { activeWorkspaceId: workspaceId })
+      timeline.push({
+        snapshotId: `current:${currentWorkspace.syncVersion ?? 0}`,
+        version: currentWorkspace.syncVersion ?? 0,
+        createdAt: currentWorkspace.updatedAt ?? new Date().toISOString(),
+        source: online ? 'Persisto cloud' : 'This device',
+        state,
+        workspace: reconstructWorkspaceState(state).workspace,
+        ui: state.ui,
+      })
+    }
+    return {
+      workspace: currentWorkspace,
+      snapshots: timeline,
+      pendingOperations,
+      lastSavedAt: timeline[0]?.createdAt ?? currentWorkspace.updatedAt,
+      status: online ? pendingOperations.length ? 'Recovered; changes are syncing' : 'Recovered from Persisto cloud' : 'Recovered from this device',
+      online,
+    }
+  },
+  restoreRecoverySnapshot: async (workspaceId, snapshot) => {
+    const ownerId = get().user?.id
+    if (!ownerId) throw new Error('Sign in to restore this workspace.')
+    const state = deserializeWorkspaceState(snapshot.state)
+    if (state.workspace.id !== workspaceId) throw new Error('This snapshot belongs to a different workspace.')
+    const restored = reconstructWorkspaceState(state)
+    if (globalThis.navigator?.onLine !== false) {
+      // Revalidate ownership before applying a cloud or cached snapshot.
+      await request(`/api/workspaces/${workspaceId}`)
+    }
+    const { name, status, tabs, activeTabId } = restored.workspace
+    await get().updateWorkspace(workspaceId, { name, status, tabs, activeTabId }, { coalesce: false })
+    return restored
   },
   deleteWorkspace: async (workspaceId) => {
     const remaining = await offlineDb.outbox.where('workspaceId').equals(workspaceId).count()
@@ -157,15 +296,48 @@ export const useWorkspaceStore = create((set, get) => ({
     const ids = ownerId ? new Set((await offlineDb.workspaces.where('ownerId').equals(ownerId).primaryKeys()).map(String)) : null
     const pendingOperations = await pendingOperationCount(ids)
     const cached = ownerId ? await listOfflineWorkspaces(ownerId) : []
+    const conflicts = ownerId ? await listOfflineConflicts(ownerId) : []
     set((state) => ({
       syncStatus,
       pendingOperations,
+      conflicts,
       online: globalThis.navigator?.onLine !== false,
       workspaces: state.workspaces.map((workspace) => {
         const local = cached.find((item) => item._id === workspace._id)
-        return local ? { ...workspace, localSyncStatus: local.localSyncStatus } : workspace
+        return local ? { ...workspace, ...local, localSyncStatus: local.localSyncStatus } : workspace
       }),
     }))
+  },
+  resolveConflict: async (operationId, workspace, resolution) => {
+    const ownerId = get().user?.id
+    if (!ownerId) throw new Error('Sign in to resolve this workspace conflict.')
+    const result = await resolveOfflineConflict({ ownerId, operationId, workspace, resolution })
+    set((state) => ({
+      conflicts: state.conflicts.filter((item) => item.operationId !== operationId),
+      syncStatus: 'pending',
+      workspaces: state.workspaces.map((item) => item._id === result.workspace._id ? { ...result.workspace, localSyncStatus: 'pending' } : item),
+    }))
+    get().scheduleSync()
+    return result
+  },
+  setRealtimeStatus: (realtimeStatus) => set({ realtimeStatus }),
+  setRealtimeDevices: (realtimeDevices) => set({ realtimeDevices }),
+  updateRealtimeDevice: (device, connected) => set((state) => ({
+    realtimeDevices: connected
+      ? [...state.realtimeDevices.filter((item) => item.sessionId !== device.sessionId), device]
+      : state.realtimeDevices.filter((item) => item.sessionId !== device.sessionId),
+  })),
+  reconcileRealtimeWorkspace: async (remoteWorkspace) => {
+    const ownerId = get().user?.id
+    if (!ownerId) return null
+    const result = await reconcileRealtimeWorkspace(ownerId, remoteWorkspace)
+    if (!result.workspace) return result
+    set((state) => ({
+      syncStatus: result.conflict ? 'conflict' : state.syncStatus,
+      workspaces: state.workspaces.map((workspace) => workspace._id === remoteWorkspace._id ? result.workspace : workspace),
+    }))
+    if (result.conflict) void get().syncPending()
+    return result
   },
   syncPending: async () => {
     const ownerId = get().user?.id

@@ -4,9 +4,12 @@ import { after, beforeEach, test } from 'node:test'
 import { normalizeWorkspaceState } from '../../../shared/workspaceState.js'
 import {
   getOfflineWorkspace,
+  listRecoverableOperations,
+  listValidWorkspaceSnapshots,
   offlineDb,
   persistWorkspaceCapture,
   persistWorkspaceUpdate,
+  resolveOfflineConflict,
   syncOutbox,
 } from './offlineDatabase.js'
 
@@ -75,6 +78,36 @@ test('a sending operation is immutable and a later edit receives a new operation
   assert.equal((await offlineDb.outbox.get(next.operation.operationId)).payload.changes.name, 'Second edit')
 })
 
+test('resolving a conflict preserves the original operation and queues an audited resolution', async () => {
+  const serverWorkspace = { _id: workspaceId, name: 'Server title', status: 'active', activeTabId: 'overview', tabs: [{ id: 'overview', name: 'Overview', widgets: [] }] }
+  const localWorkspace = { ...serverWorkspace, name: 'Local title' }
+  const oldOperation = {
+    operationId: 'conflicted-operation', workspaceId, deviceId: 'device-a', baseVersion: 0,
+    operationType: 'workspace.update', payload: { changes: { name: 'Local title' }, baseWorkspace: { ...serverWorkspace, name: 'Initial title' } },
+    createdAt: new Date().toISOString(), status: 'conflict',
+    conflict: { currentVersion: 1, currentWorkspace: serverWorkspace, localWorkspace, conflicts: [{ path: '/name' }] },
+  }
+  await offlineDb.workspaces.put({ id: workspaceId, ownerId, workspace: localWorkspace, serverVersion: 0, syncStatus: 'conflict', updatedAt: Date.now() })
+  await offlineDb.outbox.put(oldOperation)
+  const resolution = await resolveOfflineConflict({ ownerId, operationId: oldOperation.operationId, workspace: localWorkspace, resolution: 'local' })
+  assert.equal((await offlineDb.outbox.get(oldOperation.operationId)).status, 'resolved')
+  assert.equal((await offlineDb.outbox.get(resolution.operation.operationId)).status, 'pending')
+  assert.equal(resolution.operation.baseVersion, 1)
+  assert.equal(resolution.operation.payload.baseWorkspace.name, 'Server title')
+  assert.equal(resolution.operation.payload.resolution, 'local')
+})
+
+test('restoring a prior version appends an operation without replacing pending recovery work', async () => {
+  const first = await persistWorkspaceUpdate({ ownerId, workspaceId, changes: { name: 'Unfinished notes' } })
+  const restored = await persistWorkspaceUpdate({
+    ownerId, workspaceId, changes: { name: 'Earlier snapshot', status: 'active' }, coalesce: false,
+  })
+  assert.notEqual(first.operation.operationId, restored.operation.operationId)
+  assert.equal((await offlineDb.outbox.get(first.operation.operationId)).payload.changes.name, 'Unfinished notes')
+  assert.equal((await offlineDb.outbox.get(restored.operation.operationId)).payload.changes.name, 'Earlier snapshot')
+  assert.equal(await offlineDb.outbox.where('workspaceId').equals(workspaceId).count(), 2)
+})
+
 test('latest capture and snapshots survive a database reopen', async () => {
   const state = normalizeWorkspaceState({
     _id: workspaceId,
@@ -82,14 +115,27 @@ test('latest capture and snapshots survive a database reopen', async () => {
     status: 'active',
     activeTabId: 'overview',
     tabs: [{ id: 'overview', name: 'Overview', widgets: [{ id: 'notes-1', type: 'notes', title: 'Notes', size: 'medium', position: 0, settings: { content: 'Saved while offline' }, filters: {} }] }],
-  }, { activeWorkspaceId: workspaceId })
+  }, {
+    activeWorkspaceId: workspaceId,
+    selectedWidgetIds: [`overview:notes-1`],
+    searchQuery: 'launch notes',
+    scrollPositions: { window: 245 },
+    sidebarOpen: false,
+  })
   await persistWorkspaceCapture({ ownerId, workspaceId, state })
+  await persistWorkspaceUpdate({ ownerId, workspaceId, changes: { status: 'paused' } })
   await offlineDb.close()
   await offlineDb.open()
   const restored = await getOfflineWorkspace(workspaceId, ownerId)
   assert.equal(restored.captureState.stateId, state.stateId)
+  assert.equal(restored.captureState.ui.searchQuery, 'launch notes')
+  assert.equal(restored.captureState.ui.selectedWidgetIds[0], 'overview:notes-1')
+  assert.equal(restored.captureState.ui.scrollPositions.window, 245)
+  assert.equal(restored.captureState.ui.sidebarOpen, false)
   assert.equal(restored.tabs[0].widgets[0].settings.content, 'Saved while offline')
+  assert.equal(restored.status, 'paused')
   assert.equal(await offlineDb.snapshots.where('workspaceId').equals(workspaceId).count(), 1)
-  assert.equal(await offlineDb.outbox.where('workspaceId').equals(workspaceId).count(), 1)
+  assert.equal((await listValidWorkspaceSnapshots(workspaceId))[0].workspace.tabs[0].widgets[0].settings.content, 'Saved while offline')
+  assert.equal((await listRecoverableOperations(workspaceId)).length, 2)
 })
 
